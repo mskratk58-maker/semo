@@ -1,0 +1,1 @@
+"""SIMO Pharma AI package."""
