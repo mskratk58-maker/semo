@@ -1,23 +1,38 @@
+
 import asyncio
 import logging
 import os
 import re
 from collections import defaultdict
+from io import BytesIO
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
-from aiogram.types import BusinessConnection, Message
+from aiogram.types import (
+    BusinessConnection,
+    Message,
+    CallbackQuery,
+)
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 
-from simo.ai import answer_student, make_memory_summary, expand_search_query
+from simo.ai import (
+    answer_student,
+    answer_student_with_media,
+    make_memory_summary,
+    expand_search_query,
+)
 from simo.database import Database
 from simo.knowledge import search_knowledge, format_context
+from simo.keyboards import voice_selection_keyboard, VOICE_OPTIONS
+
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
+
 log = logging.getLogger("simo.business")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -26,18 +41,23 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 if not BOT_TOKEN:
     raise RuntimeError("Missing TELEGRAM_BOT_TOKEN")
+
 if not DATABASE_URL:
     raise RuntimeError("Missing DATABASE_URL")
+
 if not GEMINI_API_KEY:
     raise RuntimeError("Missing GEMINI_API_KEY")
 
-# Telegram message text limit is 4096 characters. Leave room for safety.
+
 TELEGRAM_TEXT_LIMIT = 3900
 MEMORY_CHECKPOINT_MESSAGES = 12
+
+MAX_MEDIA_SIZE = 15 * 1024 * 1024
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 db = Database(DATABASE_URL)
+
 student_locks = defaultdict(asyncio.Lock)
 
 
@@ -47,285 +67,669 @@ def clean_text(value: str | None) -> str:
 
 def is_greeting(text: str) -> bool:
     value = re.sub(r"[!.؟?،,]+$", "", text.lower().strip())
+
     greetings = (
-        "السلام عليكم", "سلام عليكم", "السلام", "صباح الخير", "مساء الخير",
-        "hello", "hi", "hey", "good morning", "good evening", "عامل ايه", "عامل إيه", "ازيك", "إزيك", "how are you",
+        "السلام عليكم", "سلام عليكم", "السلام",
+        "صباح الخير", "مساء الخير",
+        "hello", "hi", "hey",
+        "good morning", "good evening",
+        "عامل ايه", "عامل إيه",
+        "ازيك", "إزيك", "how are you",
     )
-    return any(value == item or value.startswith(item + " ") for item in greetings)
 
-
-def asks_for_question(text: str) -> bool:
-    value = text.lower()
-    phrases = (
-        "عاوز اسأل", "عايز اسأل", "عاوز أسأل", "عايز أسأل", "عندي سؤال",
-        "محتاج اسأل", "محتاج أسأل", "عاوز سؤال", "i have a question",
-        "i want to ask", "can i ask",
+    return any(
+        value == item or value.startswith(item + " ")
+        for item in greetings
     )
-    return any(item in value for item in phrases)
 
 
 def asks_for_quiz(text: str) -> bool:
     value = text.lower()
+
     phrases = (
-        "اعملي اسئلة", "اعمللي اسئلة", "عاوز اسئلة", "عايز اسئلة",
-        "اختبرني", "quiz me", "make me a quiz", "practice questions",
+        "اعملي اسئلة", "اعمللي اسئلة",
+        "عاوز اسئلة", "عايز اسئلة",
+        "اختبرني", "quiz me",
+        "make me a quiz", "practice questions",
     )
+
     return any(item in value for item in phrases)
 
 
 def study_struggle(text: str) -> bool:
     value = text.lower()
+
     phrases = (
-        "مش عارف اذاكر", "مش عارف أذاكر", "مش قادر اذاكر", "مش قادر أذاكر",
-        "مش عارف ابدأ", "مش عارف أبدأ", "مش قادر ابدأ", "مش قادر أبدأ",
-        "مش متحمس", "زهقان من المذاكرة", "متراكم عليا", "مش عارف أنظم وقتي",
-        "i can't study", "i cannot study", "i can't focus", "i cannot focus",
+        "مش عارف اذاكر", "مش عارف أذاكر",
+        "مش قادر اذاكر", "مش قادر أذاكر",
+        "مش عارف ابدأ", "مش عارف أبدأ",
+        "مش قادر ابدأ", "مش قادر أبدأ",
+        "مش متحمس", "زهقان من المذاكرة",
+        "متراكم عليا", "مش عارف أنظم وقتي",
+        "i can't study", "i cannot study",
+        "i can't focus", "i cannot focus",
         "i feel unmotivated", "i am behind",
     )
+
     return any(item in value for item in phrases)
 
 
 def choose_language(text: str) -> str | None:
     value = text.lower().strip()
-    if value in {"عربي", "العربي", "بالعربي", "arabic", "ar", "العربية"}:
+
+    if value in {
+        "عربي", "العربي", "بالعربي",
+        "arabic", "ar", "العربية",
+    }:
         return "ar"
-    if value in {"english", "انجليزي", "إنجليزي", "بالانجليزي", "بالإنجليزي", "en"}:
+
+    if value in {
+        "english", "انجليزي", "إنجليزي",
+        "بالانجليزي", "بالإنجليزي", "en",
+    }:
         return "en"
+
     return None
 
 
-async def send_business_text(message: Message, text: str) -> None:
-    """Send as the connected Telegram Business account, not as a normal bot DM."""
+async def send_business_text(
+    message: Message,
+    text: str,
+    reply_markup=None,
+):
     connection_id = message.business_connection_id
+
     if not connection_id:
-        log.warning("Business message %s arrived without a connection id", message.message_id)
+        log.warning(
+            "Business message %s has no connection id",
+            message.message_id,
+        )
         return
 
-    chunks = [text[i:i + TELEGRAM_TEXT_LIMIT] for i in range(0, len(text), TELEGRAM_TEXT_LIMIT)] or [" "]
-    for chunk in chunks:
+    chunks = [
+        text[i:i + TELEGRAM_TEXT_LIMIT]
+        for i in range(0, len(text), TELEGRAM_TEXT_LIMIT)
+    ] or [" "]
+
+    for index, chunk in enumerate(chunks):
         await bot.send_message(
             chat_id=message.chat.id,
             text=chunk,
             business_connection_id=connection_id,
             parse_mode=None,
             link_preview_options={"is_disabled": True},
+            reply_markup=reply_markup if index == 0 else None,
         )
 
 
-async def send_welcome(message: Message) -> None:
+async def send_welcome(message: Message):
     await send_business_text(
         message,
         "وعليكم السلام ورحمة الله وبركاته ❤️\n\n"
         "أنا سيمو، المساعد الذكي لطلاب الصيدلة 💊\n"
-        "أقدر أشرحلك موضوع مش واضح، أجاوب عن أسئلتك بالعربي أو بالإنجليزي، "
-        "وأجهزلك أسئلة تدريبية وأساعدك تنظم مذاكرتك.\n\n"
-        "قولي بقى يا دكتور، محتاج إيه؟ ولو عندك سؤال تحب تسأله بالعربي ولا بالإنجليزي؟",
+        "أقدر أشرحلك المحاضرات، أحلل الصور والأسئلة، "
+        "وأساعدك في قراءة ملفات PDF والتسجيلات الصوتية.\n\n"
+        "ابعت سؤالك أو الملف اللي محتاج تفهمه.",
     )
 
 
-async def maybe_update_memory(student_id: int, student: dict) -> None:
+async def send_voice_menu(message: Message):
+    await send_business_text(
+        message,
+        "اختار الصوت المفضل لسيمو 🎧\n\n"
+        "تقدر تغيّر اختيارك في أي وقت.",
+        reply_markup=voice_selection_keyboard(),
+    )
+
+
+async def maybe_update_memory(student_id: int, student: dict):
     count = await db.messages_after_memory_checkpoint(student_id)
+
     if count < MEMORY_CHECKPOINT_MESSAGES:
         return
+
     recent = await db.get_recent_messages(student_id, 24)
+
     try:
-        summary = await make_memory_summary(student.get("memory_summary", ""), recent)
+        summary = await make_memory_summary(
+            student.get("memory_summary", ""),
+            recent,
+        )
+
         await db.update_memory(student_id, summary)
-        log.info("Updated student memory for student_id=%s", student_id)
+
+        log.info(
+            "Updated student memory for student_id=%s",
+            student_id,
+        )
+
     except Exception:
-        log.exception("Memory summary update failed for student_id=%s", student_id)
+        log.exception(
+            "Memory summary update failed for student_id=%s",
+            student_id,
+        )
+
+
+async def download_telegram_file(file_id: str, file_size: int | None):
+    if file_size and file_size > MAX_MEDIA_SIZE:
+        raise ValueError("MEDIA_TOO_LARGE")
+
+    telegram_file = await bot.get_file(file_id)
+
+    if not telegram_file.file_path:
+        raise ValueError("FILE_PATH_MISSING")
+
+    buffer = BytesIO()
+
+    await bot.download_file(
+        telegram_file.file_path,
+        destination=buffer,
+        timeout=60,
+    )
+
+    data = buffer.getvalue()
+
+    if not data:
+        raise ValueError("EMPTY_FILE")
+
+    if len(data) > MAX_MEDIA_SIZE:
+        raise ValueError("MEDIA_TOO_LARGE")
+
+    return data
+
+
+async def get_message_media(message: Message):
+    """
+    Return media bytes, MIME type, media kind and a history label.
+    Supported: photo, image document, voice, audio and PDF.
+    """
+
+    if message.photo:
+        photo = message.photo[-1]
+
+        data = await download_telegram_file(
+            photo.file_id,
+            photo.file_size,
+        )
+
+        return data, "image/jpeg", "image", "[صورة مرفقة]"
+
+    if message.voice:
+        voice = message.voice
+
+        data = await download_telegram_file(
+            voice.file_id,
+            voice.file_size,
+        )
+
+        return data, "audio/ogg", "audio", "[رسالة صوتية]"
+
+    if message.audio:
+        audio = message.audio
+        mime = audio.mime_type or "audio/mpeg"
+
+        if not mime.startswith("audio/"):
+            raise ValueError("UNSUPPORTED_AUDIO")
+
+        data = await download_telegram_file(
+            audio.file_id,
+            audio.file_size,
+        )
+
+        return data, mime, "audio", "[ملف صوتي]"
+
+    if message.document:
+        document = message.document
+        mime = (document.mime_type or "").lower()
+
+        if mime == "application/pdf":
+            data = await download_telegram_file(
+                document.file_id,
+                document.file_size,
+            )
+
+            return data, "application/pdf", "pdf", "[ملف PDF]"
+
+        if mime.startswith("image/"):
+            if mime not in {
+                "image/jpeg",
+                "image/png",
+                "image/webp",
+            }:
+                raise ValueError("UNSUPPORTED_IMAGE")
+
+            data = await download_telegram_file(
+                document.file_id,
+                document.file_size,
+            )
+
+            return data, mime, "image", "[صورة مرفقة]"
+
+        if mime.startswith("audio/"):
+            data = await download_telegram_file(
+                document.file_id,
+                document.file_size,
+            )
+
+            return data, mime, "audio", "[ملف صوتي]"
+
+        raise ValueError("UNSUPPORTED_DOCUMENT")
+
+    return None
 
 
 @dp.business_connection()
-async def on_business_connection(connection: BusinessConnection) -> None:
+async def on_business_connection(
+    connection: BusinessConnection,
+):
     rights = connection.rights
-    can_reply = bool(getattr(rights, "can_reply", False)) if rights else bool(
-        getattr(connection, "can_reply", False)
+
+    can_reply = (
+        bool(getattr(rights, "can_reply", False))
+        if rights
+        else bool(getattr(connection, "can_reply", False))
     )
+
     await db.save_business_connection(
         connection_id=connection.id,
         owner_user_id=connection.user.id,
         is_enabled=connection.is_enabled,
         can_reply=can_reply,
     )
+
     log.info(
-        "Business connection updated: enabled=%s can_reply=%s owner_id=%s",
+        "Business connection updated: enabled=%s can_reply=%s",
         connection.is_enabled,
         can_reply,
-        connection.user.id,
     )
 
 
+@dp.callback_query(F.data.startswith("simo_voice:"))
+async def on_voice_selection(callback: CallbackQuery):
+    message = callback.message
+
+    if not isinstance(message, Message):
+        await callback.answer("تعذر تنفيذ الاختيار.", show_alert=True)
+        return
+
+    connection_id = message.business_connection_id
+
+    if not connection_id:
+        await callback.answer("الاتصال غير متاح.", show_alert=True)
+        return
+
+    if callback.from_user.id != message.chat.id:
+        await callback.answer("الاختيار غير متاح لهذا الحساب.", show_alert=True)
+        return
+
+    connection = await db.get_business_connection(connection_id)
+
+    if connection and (
+        not connection["is_enabled"] or not connection["can_reply"]
+    ):
+        await callback.answer("اتصال البزنس غير مفعّل.", show_alert=True)
+        return
+
+    voice = callback.data.split(":", 1)[1]
+
+    if voice not in VOICE_OPTIONS:
+        await callback.answer("اختيار غير صحيح.", show_alert=True)
+        return
+
+    await db.ensure_student(
+        callback.from_user.id,
+        callback.from_user.first_name or "",
+        callback.from_user.username or "",
+    )
+
+    await db.set_preferred_voice(
+        callback.from_user.id,
+        voice,
+    )
+
+    await callback.answer("تم حفظ اختيارك ❤️")
+
+    try:
+        await bot.send_message(
+            chat_id=message.chat.id,
+            text=(
+                "تم حفظ اختيارك بنجاح ❤️\n"
+                "اختيارك محفوظ لحسابك."
+            ),
+            business_connection_id=connection_id,
+        )
+    except Exception:
+        log.exception("Could not send voice selection confirmation")
+
+
 @dp.business_message(F.chat.type == ChatType.PRIVATE)
-async def on_business_message(message: Message) -> None:
-    """Handle incoming private messages delivered through a Business connection."""
+async def on_business_message(message: Message):
     sender = message.from_user
     connection_id = message.business_connection_id
 
-    # Ignore messages sent by the account owner, bots, or messages without sender details.
     if not sender or sender.is_bot or not connection_id:
         return
+
     if sender.id != message.chat.id:
-        # In a private chat, incoming student messages have sender.id == chat.id.
-        # This prevents responding to outgoing messages written by the account owner.
         return
+
     if message.sender_business_bot is not None:
         return
 
     connection_state = await db.get_business_connection(connection_id)
-    if connection_state and (not connection_state["is_enabled"] or not connection_state["can_reply"]):
-        log.warning("Skipped reply: Business connection is disabled or lacks can_reply")
+
+    if connection_state and (
+        not connection_state["is_enabled"]
+        or not connection_state["can_reply"]
+    ):
+        log.warning("Business connection is disabled or lacks can_reply")
         return
 
     student_id = sender.id
+
     async with student_locks[student_id]:
         try:
-            await db.ensure_student(student_id, sender.first_name or "", sender.username or "")
+            await db.ensure_student(
+                student_id,
+                sender.first_name or "",
+                sender.username or "",
+            )
 
             body = clean_text(message.text or message.caption)
-            if not body:
+
+            # Commands
+            if body:
+                command = body.split(maxsplit=1)[0].lower()
+
+                if command == "/forget_me":
+                    await db.delete_student(student_id)
+
+                    await send_business_text(
+                        message,
+                        "تم حذف ملف الذاكرة وسجل المحادثات المحفوظ الخاص بيك من قاعدة بيانات سيمو. ❤️",
+                    )
+                    return
+
+                if command in {"/help", "/start"}:
+                    await send_welcome(message)
+                    return
+
+                if command == "/voice":
+                    await send_voice_menu(message)
+                    return
+
+                if command == "/voice" or body.startswith("/voice "):
+                    parts = body.split(maxsplit=1)
+
+                    if len(parts) == 1:
+                        await send_voice_menu(message)
+                        return
+
+                    selected_voice = parts[1].strip().lower()
+
+                    if selected_voice not in VOICE_OPTIONS:
+                        await send_business_text(
+                            message,
+                            "اختار calm للصوت الهادئ أو energetic للصوت الحماسي، "
+                            "أو اكتب /voice لعرض الاختيارات.",
+                        )
+                        return
+
+                    await db.set_preferred_voice(
+                        student_id,
+                        selected_voice,
+                    )
+
+                    await send_business_text(
+                        message,
+                        "تم حفظ اختيارك بنجاح ❤️",
+                    )
+                    return
+
+            # Detect and download media
+            try:
+                media = await get_message_media(message)
+            except ValueError as error:
+                reason = str(error)
+
+                messages = {
+                    "MEDIA_TOO_LARGE": "حجم الملف كبير. الحد الأقصى حاليًا 15 ميجابايت.",
+                    "UNSUPPORTED_DOCUMENT": "نوع الملف ده غير مدعوم حاليًا. ابعت صورة أو ملف PDF أو صوت.",
+                    "UNSUPPORTED_IMAGE": "صيغة الصورة دي غير مدعومة. استخدم JPG أو PNG أو WEBP.",
+                    "UNSUPPORTED_AUDIO": "صيغة الملف الصوتي غير مدعومة.",
+                    "EMPTY_FILE": "الملف وصل فارغًا. ابعته مرة تانية.",
+                    "FILE_PATH_MISSING": "تعذر الوصول إلى الملف. حاول إرساله مرة أخرى.",
+                }
+
                 await send_business_text(
                     message,
-                    "وصلتني رسالتك يا دكتور ❤️ حاليًا أقدر أتعامل مع الأسئلة المكتوبة أو نص مرفق بصورة. "
-                    "ابعتلي السؤال كنص، ودعم تحليل الصور والملفات هنضيفه في مرحلة لاحقة.",
+                    messages.get(reason, "حصلت مشكلة أثناء قراءة الملف."),
                 )
                 return
 
-            # The Telegram command is intentionally supported inside the student's business chat.
-            command = body.split(maxsplit=1)[0].lower()
-            if command == "/forget_me":
-                await db.delete_student(student_id)
+            if not body and not media:
                 await send_business_text(
                     message,
-                    "تم حذف ملف الذاكرة وسجل المحادثات المحفوظ الخاص بيك من قاعدة بيانات سيمو. ❤️",
+                    "وصلتني رسالتك يا دكتور ❤️\n"
+                    "ابعتلي سؤال مكتوب أو صورة أو تسجيل صوتي أو ملف PDF.",
                 )
                 return
-            if command in {"/help", "/start"}:
-                await send_welcome(message)
-                return
+
+            history_label = body
+
+            if media:
+                _, _, media_kind, media_label = media
+
+                history_label = (
+                    (body + "\n" if body else "")
+                    + media_label
+                )
 
             inserted = await db.add_message(
                 student_id,
                 "user",
-                body,
+                history_label,
                 telegram_message_id=message.message_id,
                 business_connection_id=connection_id,
             )
+
             if not inserted:
-                log.info("Skipped duplicate business message chat=%s message=%s", student_id, message.message_id)
+                log.info(
+                    "Skipped duplicate message chat=%s message=%s",
+                    student_id,
+                    message.message_id,
+                )
                 return
 
             student = await db.get_student(student_id)
+
+            if not student:
+                return
+
             state = student["conversation_state"]
 
-            if is_greeting(body):
+            if body and is_greeting(body) and not media:
                 await db.set_state(student_id, "idle")
+
                 reply = (
                     "وعليكم السلام ورحمة الله وبركاته ❤️\n\n"
                     "أنا سيمو، المساعد الذكي لطلاب الصيدلة 💊\n"
-                    "قولي بقى يا دكتور، في حاجة مش فاهمها، ولا عندك سؤال، "
-                    "ولا محتاج أسئلة تدريبية أو مساعدة في المذاكرة؟"
+                    "قولي بقى يا دكتور، محتاج شرح ولا أسئلة تدريبية؟"
                 )
+
                 await send_business_text(message, reply)
                 await db.add_message(student_id, "assistant", reply)
                 return
 
-            if state == "choosing_language":
+            if body and state == "choosing_language":
                 selected = choose_language(body)
+
                 if selected:
                     await db.set_language(student_id, selected)
-                    reply = "تمام، ابعت سؤالك وأنا هشرحهولك خطوة بخطوة 💊" if selected == "ar" else "Great. Send your question and I’ll explain it step by step. 💊"
+
+                    reply = (
+                        "تمام، ابعت سؤالك وأنا هشرحهولك خطوة بخطوة 💊"
+                        if selected == "ar"
+                        else "Great. Send your question and I’ll explain it step by step. 💊"
+                    )
+
                     await send_business_text(message, reply)
                     await db.add_message(student_id, "assistant", reply)
                     return
-                # If the student sent the actual question instead of selecting, auto-detect.
+
                 await db.set_state(student_id, "asking_question")
                 state = "asking_question"
 
-            if study_struggle(body):
+            if body and study_struggle(body) and not media:
                 await db.set_state(student_id, "study_reason")
+
                 reply = (
-                    "إيه يا دكتور، مالك؟ ❤️ خلينا نفهم السبب بدل ما أقولك ذاكر وخلاص.\n"
-                    "إيه أكتر حاجة معطلاك: مش فاهم المادة، التراكم، التشتت، ولا تنظيم الوقت؟"
+                    "إيه يا دكتور، مالك؟ ❤️ خلينا نفهم السبب.\n"
+                    "إيه أكتر حاجة معطلاك: مش فاهم المادة، "
+                    "التراكم، التشتت، ولا تنظيم الوقت؟"
                 )
+
                 await send_business_text(message, reply)
                 await db.add_message(student_id, "assistant", reply)
                 return
 
-            if asks_for_quiz(body):
+            if body and asks_for_quiz(body) and not media:
                 await db.set_state(student_id, "quiz_setup")
-                reply = "حاضر يا دكتور 📝 ابعت اسم المادة أو الموضوع، وقولي تحب كام سؤال."
+
+                reply = (
+                    "حاضر يا دكتور 📝 ابعت اسم المادة أو الموضوع، "
+                    "وقولي تحب كام سؤال."
+                )
+
                 await send_business_text(message, reply)
                 await db.add_message(student_id, "assistant", reply)
                 return
 
-            if state == "study_reason":
+            preferred = student.get("preferred_language") or "auto"
+            mode = "normal"
+            prompt = body
+
+            if state == "study_reason" and body and not media:
                 mode = "study_coaching"
-                preferred = student.get("preferred_language") or "auto"
                 prompt = (
-                    "الطالب شرح سبب صعوبة المذاكرة كالتالي: " + body +
-                    ". ساعده بتعاطف ومن غير لوم، واقترح خطوتين صغيرتين واقعيتين، واسأله سؤال متابعة واحدًا فقط."
+                    "الطالب شرح سبب صعوبة المذاكرة كالتالي: "
+                    + body
+                    + ". ساعده بتعاطف ومن غير لوم، "
+                    "واقترح خطوتين صغيرتين واقعيتين، "
+                    "واسأله سؤال متابعة واحدًا فقط."
                 )
                 await db.set_state(student_id, "idle")
-            elif state == "quiz_setup":
+
+            elif state == "quiz_setup" and body and not media:
                 mode = "quiz_setup"
-                preferred = student.get("preferred_language") or "auto"
                 prompt = (
-                    "جهّز للطالب اختبارًا تدريبيًا في الموضوع التالي: " + body +
-                    ". إذا لم يحدد عدد الأسئلة فابدأ بخمسة أسئلة اختيار من متعدد. "
-                    "اعرض سؤالًا واحدًا في كل مرة، ولا تكشف الإجابة الصحيحة قبل أن يحاول الطالب."
+                    "جهّز للطالب اختبارًا تدريبيًا في الموضوع التالي: "
+                    + body
+                    + ". إذا لم يحدد عدد الأسئلة فابدأ بخمسة أسئلة اختيار من متعدد. "
+                    "اعرض سؤالًا واحدًا في كل مرة."
                 )
                 await db.set_state(student_id, "idle")
-            else:
-                mode = "explaining" if any(x in body.lower() for x in ("مش فاهم", "مش فاهمة", "explain", "اشرح")) else "normal"
-                preferred = student.get("preferred_language") or "auto"
-                prompt = body
+
+            elif body and any(
+                x in body.lower()
+                for x in ("مش فاهم", "مش فاهمة", "explain", "اشرح")
+            ):
+                mode = "explaining"
 
             history = await db.get_recent_messages(student_id, 16)
-            # Exclude the just-saved message; answer_student appends the current prompt itself.
             history_for_ai = history[:-1]
 
+            # Search bundled lecture notes when there is a text question.
+            course_context = ""
+
+            if body:
+                try:
+                    retrieval_query = await expand_search_query(body)
+                    retrieved = search_knowledge(retrieval_query, limit=7)
+                    course_context = format_context(retrieved)
+                except Exception:
+                    log.exception("Lecture retrieval failed")
+
             try:
-                # Retrieve lecture snippets for this student's current question.
-                # Everyday chat remains unrestricted; if no lecture matches, SIMO answers normally.
-                retrieval_query = await expand_search_query(body)
-                retrieved = search_knowledge(retrieval_query, limit=7)
-                course_context = format_context(retrieved)
-                reply = await answer_student(
-                    user_text=prompt,
-                    memory=student.get("memory_summary", ""),
-                    history=history_for_ai,
-                    preferred_language=preferred,
-                    mode=mode,
-                    course_context=course_context,
-                )
+                if media:
+                    media_bytes, mime_type, media_kind, _ = media
+
+                    reply = await answer_student_with_media(
+                        user_text=prompt,
+                        media_bytes=media_bytes,
+                        mime_type=mime_type,
+                        media_kind=media_kind,
+                        memory=student.get("memory_summary", ""),
+                        history=history_for_ai,
+                        preferred_language=preferred,
+                        mode=mode,
+                        course_context=course_context,
+                    )
+
+                else:
+                    reply = await answer_student(
+                        user_text=prompt,
+                        memory=student.get("memory_summary", ""),
+                        history=history_for_ai,
+                        preferred_language=preferred,
+                        mode=mode,
+                        course_context=course_context,
+                    )
+
             except Exception:
-                log.exception("Gemini response failed for student_id=%s", student_id)
-                reply = "يا دكتور حصلت مشكلة مؤقتة وأنا بجهز الرد 😅 جرّب تبعت سؤالك تاني بعد شوية."
+                log.exception(
+                    "AI response failed for student_id=%s",
+                    student_id,
+                )
+
+                reply = (
+                    "يا دكتور حصلت مشكلة مؤقتة وأنا بجهز الرد 😅 "
+                    "جرّب تبعت سؤالك تاني بعد شوية."
+                )
 
             await send_business_text(message, reply)
-            await db.add_message(student_id, "assistant", reply)
+
+            await db.add_message(
+                student_id,
+                "assistant",
+                reply,
+                business_connection_id=connection_id,
+            )
+
             await maybe_update_memory(student_id, student)
 
         except (TelegramForbiddenError, TelegramBadRequest):
             log.exception(
-                "Telegram refused a Business reply. Check that the connection is enabled and can_reply is granted."
+                "Telegram refused a Business reply. "
+                "Check the connection and can_reply permission."
             )
+
         except Exception:
             log.exception("Unhandled error while processing business message")
 
 
-async def main() -> None:
+async def main():
     await db.connect()
+
     me = await bot.get_me()
+
     log.info("Starting SIMO Business AI as @%s", me.username)
-    log.info("Polling only Telegram Business updates (business_connection, business_message)")
+
+    log.info(
+        "Polling Telegram Business updates and callback queries"
+    )
+
     try:
         await dp.start_polling(
             bot,
-            allowed_updates=["business_connection", "business_message"],
+            allowed_updates=[
+                "business_connection",
+                "business_message",
+                "callback_query",
+            ],
             close_bot_session=False,
         )
+
     finally:
         await db.close()
         await bot.session.close()
