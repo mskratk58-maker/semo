@@ -1,11 +1,17 @@
 
 import os
+import base64
+
 from google import genai
 from google.genai import types
 
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+
+MODEL = os.getenv(
+    "GEMINI_MODEL",
+    "gemini-3.5-flash-lite"
+).strip()
 
 TTS_MODEL = os.getenv(
     "GEMINI_TTS_MODEL",
@@ -13,14 +19,28 @@ TTS_MODEL = os.getenv(
 ).strip()
 
 TTS_VOICES = {
-    "calm": os.getenv("GEMINI_TTS_CALM_VOICE", "Aoede").strip(),
-    "energetic": os.getenv("GEMINI_TTS_ENERGETIC_VOICE", "Puck").strip(),
+    "calm": os.getenv(
+        "GEMINI_TTS_CALM_VOICE",
+        "Charon"
+    ).strip(),
+
+    "energetic": os.getenv(
+        "GEMINI_TTS_ENERGETIC_VOICE",
+        "Puck"
+    ).strip(),
 }
 
 if not GEMINI_API_KEY:
     raise RuntimeError("Missing GEMINI_API_KEY")
 
-_client = genai.Client(api_key=GEMINI_API_KEY)
+
+_client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options={
+        "api_version": "v1beta",
+    },
+)
+
 client = _client.aio
 
 
@@ -39,6 +59,7 @@ async def _generate(
             temperature=0.45,
         ),
     )
+
     return (response.text or "").strip()
 
 
@@ -132,6 +153,7 @@ def _build_prompt(
 
     if preferred_language and preferred_language != "auto":
         language = "العربية" if preferred_language == "ar" else "English"
+
         context.append(
             f"اللغة المفضلة لهذا الطالب: {language}. "
             "التزم بها ما لم يطلب تغييرها صراحة."
@@ -176,6 +198,7 @@ def _build_prompt(
 
     for item in transcript:
         speaker = "الطالب" if item["role"] == "user" else "سيمو"
+
         conversation.append(
             f"{speaker}:\n{item['content']}"
         )
@@ -219,7 +242,9 @@ async def answer_student(
         max_output_tokens=1400,
     )
 
-    return response_text or "معلش يا دكتور، ممكن توضح سؤالك بطريقة تانية؟"
+    return response_text or (
+        "معلش يا دكتور، ممكن توضح سؤالك بطريقة تانية؟"
+    )
 
 
 async def answer_student_with_media(
@@ -235,7 +260,6 @@ async def answer_student_with_media(
 ):
     """
     Analyze an image, audio recording, or PDF using Gemini.
-    media_bytes must contain the downloaded file bytes.
     """
 
     if not media_bytes:
@@ -251,11 +275,13 @@ async def answer_student_with_media(
             "حلل الصورة المرفقة. اقرأ الأسئلة والنصوص الظاهرة "
             "واشرح المطلوب بدقة. لا تخمّن الأجزاء غير الواضحة."
         ),
+
         "audio": (
             "استمع إلى التسجيل المرفق وافهم محتواه. "
             "أجب عن طلب الطالب أو سؤاله. "
             "إذا لم يكن الكلام واضحًا، وضّح ذلك."
         ),
+
         "pdf": (
             "اقرأ ملف PDF المرفق. "
             "افهم محتواه وأجب عن طلب الطالب اعتمادًا على الملف. "
@@ -281,6 +307,7 @@ async def answer_student_with_media(
             data=media_bytes,
             mime_type=mime_type,
         ),
+
         (
             media_instructions[media_kind]
             + "\n\nطلب الطالب:\n"
@@ -296,13 +323,16 @@ async def answer_student_with_media(
         max_output_tokens=1800,
     )
 
-    return response_text or "معلش يا دكتور، مقدرتش أقرأ المرفق بوضوح. ممكن تبعته تاني؟"
+    return response_text or (
+        "معلش يا دكتور، مقدرتش أقرأ المرفق بوضوح. "
+        "ممكن تبعته تاني؟"
+    )
 
 
 async def generate_speech(text, preferred_voice="calm"):
     """
-    Generate speech audio bytes.
-    Returns the generated audio bytes and MIME type.
+    Generate speech using Gemini 3.8 Flash TTS.
+    Returns WAV audio bytes.
     """
 
     text = (text or "").strip()
@@ -315,36 +345,85 @@ async def generate_speech(text, preferred_voice="calm"):
 
     voice_name = TTS_VOICES[preferred_voice]
 
-    response = await client.models.generate_content(
+    if preferred_voice == "calm":
+        style = (
+            "Speak in clear Egyptian Arabic. "
+            "Use a calm, warm, friendly educational delivery "
+            "with relaxed pacing."
+        )
+    else:
+        style = (
+            "Speak in clear Egyptian Arabic. "
+            "Use an energetic, friendly, enthusiastic educational "
+            "delivery with lively pacing."
+        )
+
+    interaction = await client.interactions.create(
         model=TTS_MODEL,
-        contents=text,
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=voice_name
-                    )
-                )
-            ),
-        ),
+
+        input=[
+            {
+                "type": "user_input",
+
+                "content": [
+                    {
+                        "type": "text",
+                        "text": text,
+
+                        "annotations": [
+                            {
+                                "type": "speech_metadata",
+                                "style": style,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+
+        response_format={
+            "type": "audio",
+        },
+
+        generation_config={
+            "speech_config": [
+                {
+                    "voice": voice_name,
+                }
+            ]
+        },
     )
 
-    for part in response.parts or []:
-        if part.inline_data and part.inline_data.data:
-            return (
-                part.inline_data.data,
-                part.inline_data.mime_type or "audio/wav",
-            )
+    audio = getattr(interaction, "output_audio", None)
 
-    raise RuntimeError("Gemini did not return audio data")
+    audio_data = (
+        getattr(audio, "data", None)
+        if audio else None
+    )
+
+    if not audio_data:
+        raise RuntimeError(
+            "Gemini did not return audio data"
+        )
+
+    wav_bytes = base64.b64decode(audio_data)
+
+    if not wav_bytes.startswith(b"RIFF"):
+        raise RuntimeError(
+            "Gemini returned an invalid WAV file"
+        )
+
+    return wav_bytes
 
 
 async def expand_search_query(user_text: str) -> str:
     """Add English academic equivalents to Arabic search terms."""
 
     if (
-        not any("\u0600" <= ch <= "\u06ff" for ch in (user_text or ""))
+        not any(
+            "\u0600" <= ch <= "\u06ff"
+            for ch in (user_text or "")
+        )
         or len((user_text or "").strip()) < 12
     ):
         return user_text
@@ -352,9 +431,15 @@ async def expand_search_query(user_text: str) -> str:
     casual = (user_text or "").strip().lower()
 
     if any(x in casual for x in (
-        "انت مين", "إنت مين", "دكتور ولا",
-        "عامل ايه", "عامل إيه", "ازيك", "إزيك",
-        "بتعمل ايه", "بتعمل إيه",
+        "انت مين",
+        "إنت مين",
+        "دكتور ولا",
+        "عامل ايه",
+        "عامل إيه",
+        "ازيك",
+        "إزيك",
+        "بتعمل ايه",
+        "بتعمل إيه",
     )):
         return user_text
 
@@ -367,6 +452,7 @@ async def expand_search_query(user_text: str) -> str:
                 "used in pharmacy lectures. "
                 "Return keywords only, no explanation, no more than 25 words."
             ),
+
             contents=user_text,
             max_output_tokens=70,
         )
@@ -381,7 +467,12 @@ async def make_memory_summary(old_summary, messages):
     lines = []
 
     for item in messages[-20:]:
-        role = "الطالب" if item["role"] == "user" else "سيمو"
+        role = (
+            "الطالب"
+            if item["role"] == "user"
+            else "سيمو"
+        )
+
         lines.append(
             f"{role}: {item['content'][:1000]}"
         )
@@ -403,8 +494,11 @@ async def make_memory_summary(old_summary, messages):
             "أنت منظم ذاكرة لمساعد تعليمي. "
             "أخرج ملخصًا قصيرًا فقط، دون إضافة معلومات غير موجودة."
         ),
+
         contents=prompt,
         max_output_tokens=450,
     )
 
-    return (response_text or old_summary or "").strip()
+    return (
+        response_text or old_summary or ""
+    ).strip()
